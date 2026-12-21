@@ -96,6 +96,90 @@ function normalizeReadingText(text: string): string {
 }
 
 interface PageData { title: string; blocks: ContinuousPageBlock[]; }
+/**
+ * Recover sentence context from the original paragraphs, not from the page
+ * fragments. The paginator may split one paragraph at any word, so neither
+ * the start nor the end of the visible fragment is a reliable sentence boundary.
+ * Match fragments in reading order; never join two different source paragraphs.
+ * This also works for cached pages and the provisional (unmeasured) pages.
+ */
+function buildCrossPageSentences(
+  pages: PageData[],
+  chapters: Book['content'],
+): Map<string, string> {
+  const resolved = new Map<string, string>();
+  const paragraphs = chapters.flatMap(chapter =>
+    chapter.paragraphs.filter(text => text?.trim()).map(text => normalizeReadingText(text).trim()),
+  ).filter(Boolean);
+
+  let paragraphIndex = 0;
+  let offset = 0;
+  let cachedParagraphIndex = -1;
+  let ranges: { start: number; end: number; text: string }[] = [];
+
+  const sentenceRanges = (text: string) => {
+    let cursor = 0;
+    return splitSentences(text).flatMap(sentence => {
+      const trimmed = sentence.trim();
+      if (!trimmed) return [];
+      const start = text.indexOf(trimmed, cursor);
+      if (start < 0) return [];
+      const end = start + trimmed.length;
+      cursor = end;
+      return [{ start, end, text: trimmed }];
+    });
+  };
+
+  const matchesAt = (source: string | undefined, fragment: string, start: number) =>
+    !!source && source.startsWith(fragment, start) &&
+    (start + fragment.length === source.length || /\s/.test(source[start + fragment.length]));
+
+  pages.forEach((page, pageIndex) => {
+    page.blocks.forEach((block, blockIndex) => {
+      if (block.kind !== 'paragraph') return;
+      const fragment = normalizeReadingText(block.text).trim();
+      if (!fragment) return;
+
+      let source = paragraphs[paragraphIndex];
+      if (!matchesAt(source, fragment, offset)) {
+        // A stale or inconsistent cached page must not be joined to unrelated
+        // text. Only resynchronize on a full matching original paragraph.
+        const next = paragraphs.slice(paragraphIndex, paragraphIndex + 9).indexOf(fragment);
+        if (next < 0) return;
+        paragraphIndex += next;
+        offset = 0;
+        source = paragraphs[paragraphIndex];
+      }
+
+      const start = offset;
+      const end = start + fragment.length;
+      if (start > 0 || end < source.length) {
+        if (cachedParagraphIndex !== paragraphIndex) {
+          ranges = sentenceRanges(source);
+          cachedParagraphIndex = paragraphIndex;
+        }
+        sentenceRanges(fragment).forEach((part, sentenceIndex) => {
+          const partStart = start + part.start;
+          const partEnd = start + part.end;
+          const full = ranges.find(range => range.start <= partStart && range.end >= partEnd);
+          if (full && (full.start < start || full.end > end)) {
+            resolved.set(`${pageIndex}:${blockIndex}:${sentenceIndex}`, full.text);
+          }
+        });
+      }
+
+      offset = end;
+      while (offset < source.length && /\s/.test(source[offset])) offset++;
+      if (offset >= source.length) {
+        paragraphIndex++;
+        offset = 0;
+      }
+    });
+  });
+
+  return resolved;
+}
+
 interface TocEntry { title: string; pageIdx: number; }
 interface PaginationLayoutSettings {
   fontFamily: string;
@@ -671,6 +755,10 @@ export function ReaderPage() {
   const [book, setBook] = useState<Book | null>(null);
   const [pages, setPages] = useState<PageData[]>([]);
   const [currentPageIdx, setCurrentPageIdx] = useState(0);
+  const crossPageSentences = useMemo(
+    () => book ? buildCrossPageSentences(pages, book.content) : new Map<string, string>(),
+    [pages, book],
+  );
   const [loading, setLoading] = useState(true);
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const [viewportHeight, setViewportHeight] = useState(() => window.innerHeight);
@@ -1325,30 +1413,49 @@ export function ReaderPage() {
                           const punctMatch = sentence.match(/^([\s\S]*?)([.!?…]+["'»]?\s*)$/);
                           const body = punctMatch ? punctMatch[1] : sentence;
                           const punct = punctMatch ? punctMatch[2] : '';
-                          const isSelected = selectedSentence === sentence.trim();
+                          const fullSentence = crossPageSentences.get(`${currentPageIdx}:${bi}:${si}`) || sentence.trim();
+                          const crossesPage = fullSentence !== sentence.trim();
+                          const isSelected = selectedSentence === fullSentence;
+                          const tokens = body.split(/(\s+)/);
+                          const lastTranslatableIndex = tokens.reduce(
+                            (last, token, index) => token.replace(/[^a-zA-Z'-]/g, '').length >= 2 ? index : last,
+                            -1,
+                          );
                           return (
                             <span key={si} className={`rounded transition-colors ${isSelected ? 'bg-primary/10' : ''}`}>
-                              {body.split(/(\s+)/).map((token, wi) => {
+                              {tokens.map((token, wi) => {
                                 if (token.trim() === '') return <span key={wi}>{token}</span>;
                                 const clean = token.replace(/[^a-zA-Z'-]/g, '');
-                                if (!clean || clean.length < 2) return <span key={wi}>{token}</span>;
+                                if (!clean || clean.length < 2) {
+                                  if (crossesPage && lastTranslatableIndex < 0) {
+                                    return <span key={wi} role="button" tabIndex={0} title="Перевести всё предложение" className="cursor-pointer rounded hover:bg-primary/20"
+                                      onClick={() => void handleSentenceClick(fullSentence)}
+                                      onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void handleSentenceClick(fullSentence); } }}>{token}</span>;
+                                  }
+                                  return <span key={wi}>{token}</span>;
+                                }
                                 return (
                                   <span key={wi}
                                     className="hover:bg-primary/20 rounded transition-colors cursor-pointer"
-                                    onMouseEnter={e => handleWordMouseEnter(e, clean, sentence)}
+                                    title={crossesPage && wi === lastTranslatableIndex ? 'Слово или всё предложение (включая соседние страницы)' : undefined}
+                                    onMouseEnter={e => handleWordMouseEnter(e, clean, fullSentence)}
                                     onMouseLeave={handleWordMouseLeave}
                                     onClick={e => {
                                       e.stopPropagation();
                                       // On phones, the final word is a much larger
                                       // sentence-translation target than punctuation.
-                                      const isLastWord = !body.split(/(\s+)/).slice(wi + 1)
+                                      const isLastWord = !tokens.slice(wi + 1)
                                         .some(part => /[a-zA-Z]{2,}/.test(part));
-                                      if (isMobile && isLastWord) {
+                                      // A continuation without punctuation must offer
+                                      // sentence translation on desktop as well as mobile.
+                                      if ((isMobile && isLastWord) || (crossesPage && wi === lastTranslatableIndex)) {
                                         const rect = e.currentTarget.getBoundingClientRect();
+                                        clearTimeout(hoverTimeoutRef.current);
+                                        clearTimeout(hideTimeoutRef.current);
                                         setTooltip(null);
-                                        setLastWordChoice({ word: clean, sentence, x: rect.left + rect.width / 2, y: rect.top - 8 });
+                                        setLastWordChoice({ word: clean, sentence: fullSentence, x: rect.left + rect.width / 2, y: rect.top - 8 });
                                       } else {
-                                        handleWordClick(e, clean, sentence);
+                                        handleWordClick(e, clean, fullSentence);
                                       }
                                     }}>
                                     {token}
@@ -1356,7 +1463,7 @@ export function ReaderPage() {
                                 );
                               })}
                               {punct && (
-                                <button data-testid={`button-translate-sentence-${currentPageIdx}-${bi}-${si}`} onClick={() => handleSentenceClick(sentence)} title="Перевести предложение"
+                                <button data-testid={`button-translate-sentence-${currentPageIdx}-${bi}-${si}`} onClick={() => handleSentenceClick(fullSentence)} title="Перевести предложение"
                                   className={`inline font-bold transition-colors rounded cursor-pointer ${isSelected ? 'text-primary' : 'text-primary/50 hover:text-primary'}`}>
                                   {punct}
                                 </button>
@@ -1473,7 +1580,7 @@ export function ReaderPage() {
         <button data-testid="button-reader-footer-next" aria-label="Следующая страница" onClick={handleNext} disabled={currentPageIdx === pages.length - 1} className="p-1 hover:text-foreground disabled:opacity-30 transition-colors"><ChevronRight size={14} /></button>
       </footer>
 
-      {/* Mobile: both translations are available for the final word. */}
+      {/* Both translations are available for the final word, including page continuations. */}
       {lastWordChoice && (
         <div className="fixed inset-0 z-40 flex items-end justify-center" onClick={() => setLastWordChoice(null)}>
           <div className="absolute inset-0 bg-black/20" />
