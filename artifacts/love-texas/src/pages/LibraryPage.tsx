@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Book, deleteBook, getAllBooks, getProgress, saveBook } from '@/lib/storage';
+import { Book, deleteBook, getAllBooks, getProgress, saveBook, saveProgress } from '@/lib/storage';
+import { useLocation } from 'wouter';
 import { BookCard } from '@/components/BookCard';
 import { parseEpub } from '@/lib/epub-parser';
 import { parseFb2 } from '@/lib/fb2-parser';
@@ -9,6 +10,8 @@ import { loadSubtlex } from '@/lib/subtlex';
 import { Book as BookIcon, BookOpen, Plus, RefreshCw } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import backgroundUrl from '@/assets/english-books-background.png';
+
+type PastedBook = Book & { source?: 'pasted-text' };
 
 type LibraryItem = {
   book: Book;
@@ -32,7 +35,7 @@ function ReadingDifficulty({
 }) {
   return (
     <div
-      className="mt-2.5 flex items-center justify-center gap-2 rounded-full border border-white/55 bg-white/16 px-3 py-1.5 text-[10px] text-black shadow-[0_5px_18px_rgba(57,35,26,.10),inset_0_1px_0_rgba(255,255,255,.62)] backdrop-blur-[18px] backdrop-saturate-[135%]"
+      className="mt-2.5 flex items-center justify-center gap-2 rounded-full border border-white/55 bg-white/28 px-3 py-1.5 text-[10px] text-black shadow-[0_5px_18px_rgba(57,35,26,.10),inset_0_1px_0_rgba(255,255,255,.62)] backdrop-blur-[18px] backdrop-saturate-[135%]"
       title={`Сложность чтения: ${value}/5 — ${difficultyLabel(value)}`}
       aria-label={`Сложность чтения ${value} из 5, ${difficultyLabel(value)}`}
     >
@@ -62,6 +65,16 @@ export function LibraryPage() {
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState('');
+  const [, navigate] = useLocation();
+  const [tab, setTab] = useState<'books' | 'texts'>('books');
+  const [showTextForm, setShowTextForm] = useState(false);
+  const [targetId, setTargetId] = useState('');
+  const [textTitle, setTextTitle] = useState('');
+  const [chapterTitle, setChapterTitle] = useState('');
+  const [pastedText, setPastedText] = useState('');
+  const [savingText, setSavingText] = useState(false);
+  const isText = (book: Book) => (book as PastedBook).source === 'pasted-text';
+  const visibleBooks = books.filter(item => isText(item.book) === (tab === 'texts'));
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const loadBooks = async () => {
@@ -188,6 +201,41 @@ export function LibraryPage() {
     }
   };
 
+  const handleSaveText = async (openReader: boolean) => {
+    if (savingText || !pastedText.trim() || (!targetId && !textTitle.trim())) return;
+    setSavingText(true);
+    setError('');
+    try {
+      const existing = targetId ? (await getAllBooks()).find(b => b.id === Number(targetId) && isText(b)) : undefined;
+      if (targetId && !existing) throw new Error('Text not found');
+      const paragraphs = pastedText.replace(/\r\n?/g, '\n').split(/\n+/).map(p => p.trim()).filter(Boolean);
+      const content = [...(existing?.content ?? []), { title: chapterTitle.trim() || `Chapter ${(existing?.content.length ?? 0) + 1}`, paragraphs }];
+      const totalPages = paginateBook(content, 6).totalPages;
+      const book: PastedBook = {
+        ...existing,
+        title: existing?.title ?? textTitle.trim(),
+        author: existing?.author ?? 'Мои тексты',
+        source: 'pasted-text',
+        content,
+        level: analyzeBookLevel(content).level,
+        addedAt: existing?.addedAt ?? Date.now(),
+        totalPages,
+        fileSizeKb: Math.max(1, Math.round(new Blob([content.flatMap(c => c.paragraphs).join('\n')]).size / 1024)),
+      };
+      const previousProgress = existing?.id !== undefined ? await getProgress(existing.id) : undefined;
+      const id = await saveBook(book);
+      if (previousProgress) await saveProgress({ ...previousProgress, percentComplete: Math.min(100, previousProgress.percentComplete * (existing?.totalPages ?? totalPages) / totalPages) });
+      setShowTextForm(false);
+      setPastedText(''); setTextTitle(''); setChapterTitle(''); setTargetId('');
+      setTab('texts');
+      if (openReader) navigate(`/reader/${id}`);
+      else await loadBooks();
+    } catch (err) {
+      console.error(err);
+      setError('Не удалось сохранить текст. Вставленный текст не удалён.');
+    } finally { setSavingText(false); }
+  };
+
   const handleDelete = async (id: number) => {
     await deleteBook(id);
     await loadBooks();
@@ -245,11 +293,26 @@ export function LibraryPage() {
         </div>
       </div>
 
+      <div className="flex flex-wrap gap-2 mb-5">
+        <button type="button" onClick={() => setTab('books')} className={`px-5 py-3 rounded-xl font-semibold ${tab === 'books' ? 'bg-primary text-white' : 'bg-card text-foreground'}`}>Книги</button>
+        <button type="button" onClick={() => setTab('texts')} className={`px-5 py-3 rounded-xl font-semibold ${tab === 'texts' ? 'bg-primary text-white' : 'bg-card text-foreground'}`}>Мои тексты</button>
+        <button type="button" onClick={() => { setTab('texts'); setShowTextForm(true); }} className="flex items-center gap-2 px-5 py-3 rounded-xl bg-card text-foreground font-semibold"><Plus size={18} /> Вставить текст</button>
+      </div>
+      {tab === 'texts' && showTextForm && (
+        <div className="mb-6 bg-card text-foreground rounded-2xl p-4 sm:p-6 space-y-4 shadow-lg">
+          <div className="flex justify-between items-center"><h2 className="text-xl font-semibold">Добавить текст</h2><button type="button" disabled={savingText} onClick={() => setShowTextForm(false)} className="p-3 text-xl" aria-label="Закрыть">×</button></div>
+          <label className="block text-sm font-medium">Книга<select value={targetId} onChange={e => setTargetId(e.target.value)} className="block mt-1 w-full rounded-xl border bg-background p-3 text-base"><option value="">Новая книга</option>{books.filter(i => isText(i.book)).map(i => <option key={i.book.id} value={i.book.id}>{i.book.title}</option>)}</select></label>
+          {!targetId && <label className="block text-sm font-medium">Название книги<input value={textTitle} onChange={e => setTextTitle(e.target.value)} placeholder="Название" className="block mt-1 w-full rounded-xl border bg-background p-3 text-base" /></label>}
+          <label className="block text-sm font-medium">Название главы (необязательно)<input value={chapterTitle} onChange={e => setChapterTitle(e.target.value)} placeholder="Chapter 1" className="block mt-1 w-full rounded-xl border bg-background p-3 text-base" /></label>
+          <label className="block text-sm font-medium">Текст<textarea value={pastedText} onChange={e => setPastedText(e.target.value)} placeholder="Вставь сюда готовый английский текст" className="block mt-1 w-full min-h-[240px] rounded-xl border bg-background p-3 text-base resize-y" /></label>
+          <div className="flex flex-wrap gap-2"><button type="button" disabled={savingText || !pastedText.trim() || (!targetId && !textTitle.trim())} onClick={() => handleSaveText(true)} className="bg-primary text-white rounded-xl px-5 py-3 font-semibold disabled:opacity-50">Сохранить и читать</button><button type="button" disabled={savingText || !pastedText.trim() || (!targetId && !textTitle.trim())} onClick={() => handleSaveText(false)} className="bg-secondary text-secondary-foreground rounded-xl px-5 py-3 font-semibold disabled:opacity-50">Сохранить</button></div>
+        </div>
+      )}
       <div className="flex flex-wrap gap-3 mb-6">
         <div className="inline-flex items-center gap-2 rounded-full bg-white/55 border border-black/10 px-3.5 py-2 text-xs library-copy shadow-sm">
           <BookOpen size={14} />
           <span data-testid="text-library-count">
-            {books.length} {books.length === 1 ? 'книга' : 'книг'}
+            {visibleBooks.length} {tab === 'texts' ? '— мои тексты' : '— книги'}
           </span>
         </div>
       </div>
@@ -279,10 +342,10 @@ export function LibraryPage() {
             </div>
           ))}
         </div>
-      ) : books.length > 0 ? (
+      ) : visibleBooks.length > 0 ? (
         <AnimatePresence>
           <div className="book-grid">
-            {books.map((item, idx) => (
+            {visibleBooks.map((item, idx) => (
               <motion.div
                 key={item.book.id}
                 initial={{ opacity: 0, y: 20 }}
@@ -303,6 +366,8 @@ export function LibraryPage() {
             ))}
           </div>
         </AnimatePresence>
+      ) : tab === 'texts' ? (
+        <div className="rounded-2xl bg-card/90 p-8 text-center text-foreground">Здесь будут твои тексты. Нажми «Вставить текст», чтобы добавить первую главу.</div>
       ) : (
         <div className="flex flex-col items-center justify-center py-20 px-6 text-center rounded-2xl border border-dashed border-primary/30 bg-card/55">
           <div className="w-24 h-24 bg-secondary/60 rounded-[28px] rotate-[-4deg] flex items-center justify-center text-primary mb-5 shadow-sm">
