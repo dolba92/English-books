@@ -195,7 +195,7 @@ interface PaginationLayoutSettings {
 }
 
 const paginationMemoryCache = new Map<string, PageData[]>();
-const PAGINATION_CACHE_VERSION = 2;
+const PAGINATION_CACHE_VERSION = 3;
 
 
 // ── Word Tooltip ─────────────────────────────────────────────────────────────
@@ -794,6 +794,25 @@ export function ReaderPage() {
   const [jumpValue, setJumpValue] = useState('');
   const [editingPage, setEditingPage] = useState(false);
   const readerRootRef = useRef<HTMLDivElement>(null);
+  const pageViewportRef = useRef<HTMLDivElement>(null);
+  const [pageViewport, setPageViewport] = useState<{width: number; height: number} | null>(null);
+  useEffect(() => {
+    const el = pageViewportRef.current;
+    if (!el || loading) return;
+    const measure = () => {
+      const width = Math.floor(el.clientWidth);
+      const height = Math.floor(el.clientHeight);
+      if (width < 100 || height < 100) return;
+      setPageViewport(old => old?.width === width && old?.height === height ? old : {width, height});
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    measure();
+    return () => observer.disconnect();
+  }, [loading]);
+  useEffect(() => {
+    if (pageViewportRef.current) pageViewportRef.current.scrollTop = 0;
+  }, [currentPageIdx]);
   const touchStartXRef = useRef<number | null>(null);
   const readingAnchorRef = useRef<string | null>(null);
   const restoredProgressRef = useRef<Awaited<ReturnType<typeof getProgress>>>(undefined);
@@ -934,10 +953,10 @@ export function ReaderPage() {
       const horizontalPadding = isMobileLayout
         ? (paginationLayout.pageMargin === 'compact' ? 24 : paginationLayout.pageMargin === 'wide' ? 48 : 36)
         : (paginationLayout.pageMargin === 'compact' ? 48 : paginationLayout.pageMargin === 'wide' ? 128 : 80);
-      const contentWidth = Math.max(260, Math.min(mainWidth, maxReaderWidth) - horizontalPadding);
+      const contentWidth = pageViewport?.width ?? Math.max(260, Math.min(mainWidth, maxReaderWidth) - horizontalPadding);
       const verticalPadding = isMobileLayout ? 24 : 32;
       const hintReserve = showHint ? (isMobileLayout ? 112 : 84) : 0;
-      const contentHeight = Math.max(180, viewportHeight - 56 - 44 - verticalPadding - hintReserve - 24);
+      const contentHeight = Math.max(100, (pageViewport?.height ?? (viewportHeight - 56 - 44 - verticalPadding - hintReserve - 24)) - Math.ceil(paginationLayout.fontSize * paginationLayout.lineHeight * (isMobileLayout ? 2 : 1)));
       const fontCssForMeasure = getFontCss(paginationLayout.fontFamily);
       const illustrationReserve = paginationLayout.showIllustrations
         ? Math.max(0, Math.min(contentHeight * 0.78, viewportHeight - 170))
@@ -1041,6 +1060,7 @@ export function ReaderPage() {
     book,
     viewportWidth,
     viewportHeight,
+    pageViewport,
     selectedSentence,
     showToc,
     paginationLayout,
@@ -1287,7 +1307,7 @@ export function ReaderPage() {
          </div>
       </header>
 
-       <div className="flex flex-1 overflow-hidden relative" onTouchStart={event => { touchStartXRef.current = event.touches[0]?.clientX ?? null; }} onTouchEnd={event => {
+       <div className="flex flex-1 min-h-0 overflow-hidden relative" onTouchStart={event => { touchStartXRef.current = event.touches[0]?.clientX ?? null; }} onTouchEnd={event => {
          if (touchStartXRef.current === null) return;
          const delta = (event.changedTouches[0]?.clientX ?? 0) - touchStartXRef.current;
          touchStartXRef.current = null;
@@ -1338,11 +1358,11 @@ export function ReaderPage() {
              <ChevronRight size={18} aria-hidden="true" />
           </button>
 
-           <div className={`w-full ${widthClass} ${marginClass} py-3 sm:py-4 h-full overflow-hidden`}>
+           <div className={`w-full ${widthClass} ${marginClass} py-3 sm:py-4 h-full min-h-0 flex flex-col overflow-hidden`}>
             <AnimatePresence>
               {showHint && (
                 <motion.div initial={{ opacity: 0, y: -8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}
-                  className="mb-5 flex items-center gap-3 bg-primary/8 border border-primary/20 rounded-2xl px-4 py-3 text-sm text-foreground/80">
+                  className="mb-5 shrink-0 flex items-center gap-3 bg-primary/8 border border-primary/20 rounded-2xl px-4 py-3 text-sm text-foreground/80">
                    <span className="text-primary shrink-0"><BookOpen size={16} /></span>
                   <span>Наведите на <span className="text-primary font-semibold">слово</span> — увидите перевод и значения. Нажмите на <span className="text-primary font-semibold">{isMobile ? "последнее слово предложения" : "точку"}</span> — {isMobile ? "выберите перевод слова или предложения" : "перевод предложения"}</span>
                    <button data-testid="button-dismiss-reader-hint" aria-label="Скрыть подсказку" onClick={() => { setShowHint(false); localStorage.setItem('reader-hint-dismissed', '1'); }}
@@ -1353,6 +1373,7 @@ export function ReaderPage() {
               )}
             </AnimatePresence>
 
+            <div ref={pageViewportRef} className="flex-1 min-h-0 overflow-y-auto overscroll-contain" style={{ WebkitOverflowScrolling: "touch" }}>
             <AnimatePresence mode="wait">
               <motion.div key={currentPageIdx} initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -20 }} transition={{ duration: 0.25 }}
                style={{ fontSize: `${readerFontSize}px`, lineHeight: readerLineHeight, fontFamily: fontCss, fontWeight: settings.fontWeight }}>
@@ -1465,9 +1486,10 @@ export function ReaderPage() {
                               {punct && (
                                 <button data-testid={`button-translate-sentence-${currentPageIdx}-${bi}-${si}`} onClick={() => handleSentenceClick(fullSentence)} title="Перевести предложение"
                                   className={`inline font-bold transition-colors rounded cursor-pointer ${isSelected ? 'text-primary' : 'text-primary/50 hover:text-primary'}`}>
-                                  {punct}
+                                  {punct.trimEnd()}
                                 </button>
                               )}
+                              {punct && si < sentences.length - 1 ? " " : null}
                             </span>
                           );
                         })}
@@ -1477,6 +1499,7 @@ export function ReaderPage() {
                 </div>
               </motion.div>
             </AnimatePresence>
+            </div>
           </div>
         </main>
 
